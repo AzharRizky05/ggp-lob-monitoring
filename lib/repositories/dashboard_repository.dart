@@ -1,13 +1,14 @@
 import 'package:flutter/foundation.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
-import '../core/services/supabase_service.dart';
+import '../core/services/api_client.dart';
 import '../features/dashboard/models/dashboard_data.dart';
 
+/// Repository Dashboard.
+/// Endpoint: production_batches, quality_controls (/rest/v1/...)
 class DashboardRepository {
   DashboardRepository();
 
-  final SupabaseClient _client = SupabaseService.client;
+  final ApiClient _api = ApiClient.instance;
 
   static const List<String> _activeStatuses = [
     'Preparation',
@@ -24,25 +25,27 @@ class DashboardRepository {
 
   /// [operatorId] diisi untuk role Operator, supaya hanya batch miliknya yang dihitung.
   Future<DashboardData> getDashboardData({String? operatorId}) async {
-    var query = _client.from('production_batches').select('''
-      id, batch_code, status, current_volume, production_date, updated_at,
-      users!production_batches_operator_id_fkey(full_name)
-    ''');
+    final query = <String, dynamic>{
+      'select': 'id,batch_code,status,current_volume,production_date,updated_at,'
+          'users!production_batches_operator_id_fkey(full_name)',
+      'order': 'updated_at.desc',
+    };
 
     if (operatorId != null) {
-      query = query.eq('operator_id', operatorId);
+      query['operator_id'] = 'eq.$operatorId';
     }
 
-    final response = await query.order('updated_at', ascending: false);
+    // GET /production_batches?select=...&order=updated_at.desc
+    final response = await _api.get('/production_batches', query: query);
     final batches = (response as List)
-        .map((e) => Map<String, dynamic>.from(e))
+        .map((e) => Map<String, dynamic>.from(e as Map))
         .toList();
 
     int countStatus(bool Function(String status) test) => batches
         .where((b) => test((b['status'] ?? '').toString()))
         .length;
 
-    // Operator tidak membutuhkan angka QC, jadi query ini dilewati.
+    // Operator tidak membutuhkan angka QC, jadi permintaan ini dilewati.
     final qc = operatorId == null
         ? await _getQcCounts()
         : const <String, int>{};
@@ -76,9 +79,13 @@ class DashboardRepository {
     );
   }
 
+  /// GET /quality_controls?select=result
   Future<Map<String, int>> _getQcCounts() async {
     try {
-      final rows = await _client.from('quality_controls').select('result');
+      final rows = await _api.get(
+        '/quality_controls',
+        query: {'select': 'result'},
+      );
       final counts = <String, int>{'Passed': 0, 'Failed': 0};
 
       for (final row in rows as List) {

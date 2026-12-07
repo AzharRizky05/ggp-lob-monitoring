@@ -1,38 +1,52 @@
-import 'dart:convert';
+import 'package:dio/dio.dart';
 
-import 'package:flutter_dotenv/flutter_dotenv.dart';
-import 'package:http/http.dart' as http;
-import 'package:supabase_flutter/supabase_flutter.dart';
-
-import '../core/services/supabase_service.dart';
+import '../core/config/api_config.dart';
+import '../core/services/api_client.dart';
 import '../features/users/models/user_model.dart';
 
+/// Repository User Management.
+/// Endpoint: users, roles (/rest/v1/...) dan signup (/auth/v1/signup).
 class UserRepository {
   UserRepository();
 
-  final SupabaseClient _client = SupabaseService.client;
+  final ApiClient _api = ApiClient.instance;
 
-  // Diambil dari file .env, sama seperti yang dipakai Supabase.initialize di main.dart.
-  String get _supabaseUrl => dotenv.env['SUPABASE_URL'] ?? '';
-  String get _supabaseKey => dotenv.env['SUPABASE_PUBLISHABLE_KEY'] ?? '';
+  /// Klien terpisah untuk endpoint signup, tanpa token Administrator,
+  /// supaya sesi Administrator yang sedang login tidak tergantikan.
+  final Dio _authDio = Dio(
+    BaseOptions(
+      baseUrl: ApiConfig.authUrl,
+      connectTimeout: const Duration(seconds: 15),
+      receiveTimeout: const Duration(seconds: 20),
+      headers: {
+        'apikey': ApiConfig.anonKey,
+        'Content-Type': 'application/json',
+      },
+    ),
+  );
 
+  /// GET /users?select=...&order=full_name
   Future<List<UserModel>> getUsers() async {
-    final response = await _client
-        .from('users')
-        .select('''
-          id, auth_id, full_name, email, phone, role_id, is_active, created_at,
-          roles!users_role_id_fkey(role_name)
-        ''')
-        .order('full_name');
+    final response = await _api.get(
+      '/users',
+      query: {
+        'select': 'id,auth_id,full_name,email,phone,role_id,is_active,created_at,'
+            'roles!users_role_id_fkey(role_name)',
+        'order': 'full_name',
+      },
+    );
 
     return (response as List)
-        .map((e) => UserModel.fromMap(Map<String, dynamic>.from(e)))
+        .map((e) => UserModel.fromMap(Map<String, dynamic>.from(e as Map)))
         .toList();
   }
 
+  /// GET /roles?select=id,role_name&order=id
   Future<List<RoleOption>> getRoles() async {
-    final response =
-        await _client.from('roles').select('id, role_name').order('id');
+    final response = await _api.get(
+      '/roles',
+      query: {'select': 'id,role_name', 'order': 'id'},
+    );
 
     return (response as List)
         .map(
@@ -60,21 +74,27 @@ class UserRepository {
     );
 
     try {
-      await _client.from('users').upsert({
-        'auth_id': authId,
-        'full_name': fullName,
-        'email': email,
-        'phone': phone,
-        'role_id': roleId,
-        'is_active': isActive,
-      }, onConflict: 'auth_id');
-    } on PostgrestException catch (e) {
+      // POST /users?on_conflict=auth_id
+      await _api.upsert(
+        '/users',
+        onConflict: 'auth_id',
+        data: {
+          'auth_id': authId,
+          'full_name': fullName,
+          'email': email,
+          'phone': phone,
+          'role_id': roleId,
+          'is_active': isActive,
+        },
+      );
+    } on ApiException catch (e) {
       throw Exception(
         'Akun login sudah dibuat, tetapi profil gagal disimpan: ${e.message}',
       );
     }
   }
 
+  /// PATCH /users?id=eq.{id}
   Future<void> updateUser({
     required String id,
     required String fullName,
@@ -83,58 +103,54 @@ class UserRepository {
     required bool isActive,
   }) async {
     try {
-      final updated = await _client
-          .from('users')
-          .update({
-            'full_name': fullName,
-            'phone': phone,
-            'role_id': roleId,
-            'is_active': isActive,
-            'updated_at': DateTime.now().toUtc().toIso8601String(),
-          })
-          .eq('id', id)
-          .select('id');
+      final updated = await _api.patch(
+        '/users',
+        query: {'id': 'eq.$id', 'select': 'id'},
+        data: {
+          'full_name': fullName,
+          'phone': phone,
+          'role_id': roleId,
+          'is_active': isActive,
+          'updated_at': DateTime.now().toUtc().toIso8601String(),
+        },
+      );
 
       if (updated.isEmpty) {
         throw Exception(
           'Perubahan tidak tersimpan. Periksa izin (RLS) pada tabel users.',
         );
       }
-    } on PostgrestException catch (e) {
+    } on ApiException catch (e) {
       throw Exception(e.message);
     }
   }
 
-  /// Memanggil endpoint signup Supabase Auth secara langsung (tanpa klien aplikasi),
-  /// supaya sesi Administrator yang sedang login tidak tergantikan.
+  /// POST /auth/v1/signup
   Future<String> _signUp({
     required String email,
     required String password,
     required String fullName,
   }) async {
-    if (_supabaseUrl.isEmpty || _supabaseKey.isEmpty) {
-      throw Exception(
-        'Konfigurasi Supabase tidak ditemukan. Periksa SUPABASE_URL dan SUPABASE_PUBLISHABLE_KEY di file .env.',
+    try {
+      final response = await _authDio.post(
+        '/signup',
+        data: {
+          'email': email,
+          'password': password,
+          'data': {'full_name': fullName},
+        },
       );
-    }
 
-    final response = await http.post(
-      Uri.parse('$_supabaseUrl/auth/v1/signup'),
-      headers: {
-        'apikey': _supabaseKey,
-        'Content-Type': 'application/json',
-      },
-      body: jsonEncode({
-        'email': email,
-        'password': password,
-        'data': {'full_name': fullName},
-      }),
-    );
+      final body = response.data;
+      final user = (body is Map && body['user'] is Map) ? body['user'] : body;
+      final id = user is Map ? user['id'] : null;
 
-    final dynamic body =
-        response.body.isEmpty ? <String, dynamic>{} : jsonDecode(response.body);
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
+      if (id == null) {
+        throw Exception('Akun login tidak berhasil dibuat.');
+      }
+      return id.toString();
+    } on DioException catch (e) {
+      final body = e.response?.data;
       final message = body is Map
           ? (body['msg'] ??
                   body['error_description'] ??
@@ -144,14 +160,6 @@ class UserRepository {
           : 'Gagal membuat akun login.';
       throw Exception(_translateAuthError(message));
     }
-
-    final user = (body is Map && body['user'] is Map) ? body['user'] : body;
-    final id = user is Map ? user['id'] : null;
-
-    if (id == null) {
-      throw Exception('Akun login tidak berhasil dibuat.');
-    }
-    return id.toString();
   }
 
   String _translateAuthError(String message) {

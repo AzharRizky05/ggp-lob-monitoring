@@ -1,121 +1,102 @@
-import 'package:supabase_flutter/supabase_flutter.dart';
-
-import '../core/services/supabase_service.dart';
+import '../core/services/api_client.dart';
 import '../core/workflows/operator_workflow.dart';
 import '../features/monitoring/models/monitoring_model.dart';
 
+/// Repository Production Monitoring.
+/// Data diambil lewat endpoint: /rest/v1/production_logs
 class MonitoringRepository {
   MonitoringRepository();
 
-  final SupabaseClient _client = SupabaseService.client;
+  final ApiClient _api = ApiClient.instance;
 
+  static const String _logs = '/production_logs';
+  static const String _batches = '/production_batches';
+
+  /// Kolom log + data batch + nama operator (relasi bertingkat)
+  static const String _select =
+      '*,production_batches!production_logs_batch_id_fkey('
+      'id,batch_code,status,operator_id,'
+      'users!production_batches_operator_id_fkey(full_name))';
+
+  /// GET /production_logs?select=...&order=recorded_at.desc
   Future<List<MonitoringModel>> getMonitoring() async {
-    final response = await _client
-        .from('production_logs')
-        .select('''
-          *,
-          production_batches!production_logs_batch_id_fkey(
-            id,
-            batch_code,
-            status,
-            operator_id,
-            users!production_batches_operator_id_fkey(
-              full_name
-            )
-          )
-        ''')
-        .order('recorded_at', ascending: false);
+    final response = await _api.get(
+      _logs,
+      query: {'select': _select, 'order': 'recorded_at.desc'},
+    );
 
     return (response as List)
         .map((e) => MonitoringModel.fromMap(
-              Map<String, dynamic>.from(e),
+              Map<String, dynamic>.from(e as Map),
             ))
         .toList();
   }
 
-  Future<MonitoringModel?> getMonitoringById(
-    String id,
-  ) async {
-    final response = await _client
-        .from('production_logs')
-        .select('''
-          *,
-          production_batches!production_logs_batch_id_fkey(
-            id,
-            batch_code,
-            status,
-            operator_id,
-            users!production_batches_operator_id_fkey(
-              full_name
-            )
-          )
-        ''')
-        .eq('id', id)
-        .maybeSingle();
+  /// GET /production_logs?id=eq.{id}
+  Future<MonitoringModel?> getMonitoringById(String id) async {
+    final response = await _api.get(
+      _logs,
+      query: {'select': _select, 'id': 'eq.$id', 'limit': 1},
+    );
 
-    if (response == null) {
-      return null;
-    }
+    final list = response as List;
+    if (list.isEmpty) return null;
 
     return MonitoringModel.fromMap(
-      Map<String, dynamic>.from(response),
+      Map<String, dynamic>.from(list.first as Map),
     );
   }
 
-  Future<void> createMonitoring(
-    MonitoringModel monitoring,
-  ) async {
-    //
+  /// Menambah monitoring. Tiga langkah:
+  /// 1) GET status batch, 2) POST log, 3) PATCH status batch.
+  Future<void> createMonitoring(MonitoringModel monitoring) async {
     // 1. ambil status batch sekarang = tahap produksi yang sedang dicatat
-    //
-    final batch = await _client
-        .from('production_batches')
-        .select('status')
-        .eq('id', monitoring.batchId)
-        .single();
+    final batchRes = await _api.get(
+      _batches,
+      query: {
+        'select': 'status',
+        'id': 'eq.${monitoring.batchId}',
+        'limit': 1,
+      },
+    );
 
-    final currentStatus = batch['status'].toString();
+    final batchList = batchRes as List;
+    if (batchList.isEmpty) {
+      throw Exception('Batch tidak ditemukan.');
+    }
 
-    //
+    final currentStatus = batchList.first['status'].toString();
+
     // 2. simpan monitoring beserta tahapnya
-    //
-    await _client.from('production_logs').insert({
+    await _api.post(_logs, data: {
       ...monitoring.toMap(),
       'stage': currentStatus,
     });
 
-    //
     // 3. hitung status berikutnya
-    //
-    final nextStatus = OperatorWorkflow.nextStatus(
-      currentStatus,
-    );
+    final nextStatus = OperatorWorkflow.nextStatus(currentStatus);
 
-    //
     // 4. update status batch + volume terakhir
-    //
-    await _client.from('production_batches').update({
-      'status': nextStatus,
-      'current_volume': monitoring.volume,
-      'updated_at': DateTime.now().toUtc().toIso8601String(),
-    }).eq(
-      'id',
-      monitoring.batchId,
+    await _api.patch(
+      _batches,
+      query: {'id': 'eq.${monitoring.batchId}', 'select': 'id'},
+      data: {
+        'status': nextStatus,
+        'current_volume': monitoring.volume,
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+      },
     );
   }
 
-  Future<void> updateMonitoring(
-    MonitoringModel monitoring,
-  ) async {
-    final updated = await _client
-        .from('production_logs')
-        .update(
-          monitoring.toMap(),
-        )
-        .eq('id', monitoring.id)
-        .select('id');
+  /// PATCH /production_logs?id=eq.{id}
+  Future<void> updateMonitoring(MonitoringModel monitoring) async {
+    final updated = await _api.patch(
+      _logs,
+      query: {'id': 'eq.${monitoring.id}', 'select': 'id'},
+      data: monitoring.toMap(),
+    );
 
-    // Kalau RLS memblokir, Supabase tidak error tapi tidak ada baris yang berubah.
+    // Kalau RLS memblokir, endpoint tidak error tapi tidak ada baris yang berubah.
     if (updated.isEmpty) {
       throw Exception(
         'Perubahan tidak tersimpan. Periksa izin (RLS) pada tabel production_logs.',
@@ -123,9 +104,8 @@ class MonitoringRepository {
     }
   }
 
-  Future<void> deleteMonitoring(
-    String id,
-  ) async {
-    await _client.from('production_logs').delete().eq('id', id);
+  /// DELETE /production_logs?id=eq.{id}
+  Future<void> deleteMonitoring(String id) async {
+    await _api.delete(_logs, query: {'id': 'eq.$id', 'select': 'id'});
   }
 }

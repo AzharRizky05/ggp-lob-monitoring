@@ -1,40 +1,60 @@
 import 'package:flutter/foundation.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
-import '../core/services/supabase_service.dart';
+import '../core/services/api_client.dart';
 import '../core/workflows/approval_workflow.dart';
 import '../features/approval/models/approval_history_model.dart';
 import '../features/approval/models/approval_model.dart';
 import '../features/approval/models/production_history_model.dart';
 
+/// Repository Approval.
+/// Endpoint: production_batches, approvals, production_history,
+/// quality_controls, users (/rest/v1/...)
 class ApprovalRepository {
   ApprovalRepository();
 
-  final SupabaseClient _client = SupabaseService.client;
+  final ApiClient _api = ApiClient.instance;
+
+  static const String _batches = '/production_batches';
+  static const String _approvals = '/approvals';
+  static const String _history = '/production_history';
+  static const String _qc = '/quality_controls';
+  static const String _users = '/users';
+
+  /// Mengambil satu baris pertama dari hasil GET, atau null bila kosong.
+  Future<Map<String, dynamic>?> _first(
+    String path,
+    Map<String, dynamic> query,
+  ) async {
+    final response = await _api.get(path, query: {...query, 'limit': 1});
+    final list = response as List;
+    if (list.isEmpty) return null;
+    return Map<String, dynamic>.from(list.first as Map);
+  }
 
   /// Batch yang menunggu keputusan Supervisor.
   Future<List<ApprovalModel>> getApprovalList() async {
-    final batches = await _client
-        .from('production_batches')
-        .select()
-        .eq('status', ApprovalWorkflow.waitingStatus)
-        .order('production_date', ascending: false);
+    final batches = await _api.get(
+      _batches,
+      query: {
+        'select': '*',
+        'status': 'eq.${ApprovalWorkflow.waitingStatus}',
+        'order': 'production_date.desc',
+      },
+    );
 
     final List<ApprovalModel> approvals = [];
     for (final item in batches as List) {
-      final batch = Map<String, dynamic>.from(item);
+      final batch = Map<String, dynamic>.from(item as Map);
 
-      final user = await _client
-          .from('users')
-          .select('full_name')
-          .eq('id', batch['operator_id'])
-          .maybeSingle();
+      final user = await _first(_users, {
+        'select': 'full_name',
+        'id': 'eq.${batch['operator_id']}',
+      });
 
-      final qc = await _client
-          .from('quality_controls')
-          .select('id, ph, result, notes, inspection_date')
-          .eq('batch_id', batch['id'])
-          .maybeSingle();
+      final qc = await _first(_qc, {
+        'select': 'id,ph,result,notes,inspection_date',
+        'batch_id': 'eq.${batch['id']}',
+      });
 
       approvals.add(
         ApprovalModel.fromMap({
@@ -52,43 +72,43 @@ class ApprovalRepository {
   Future<List<ApprovalHistoryModel>> getApprovalHistoryList({
     String? statusFilter,
   }) async {
-    var query = _client.from('approvals').select();
+    final query = <String, dynamic>{
+      'select': '*',
+      'order': 'approved_at.desc',
+    };
 
     if (statusFilter != null && statusFilter != 'Semua') {
-      query = query.eq('approval_status', statusFilter);
+      query['approval_status'] = 'eq.$statusFilter';
     } else {
-      query = query.neq('approval_status', 'Waiting');
+      query['approval_status'] = 'neq.Waiting';
     }
 
-    final rows = await query.order('approved_at', ascending: false);
+    final rows = await _api.get(_approvals, query: query);
 
     final List<ApprovalHistoryModel> histories = [];
     for (final item in rows as List) {
-      final approval = Map<String, dynamic>.from(item);
+      final approval = Map<String, dynamic>.from(item as Map);
 
-      final batch = await _client
-          .from('production_batches')
-          .select('batch_code, production_date, operator_id')
-          .eq('id', approval['batch_id'])
-          .maybeSingle();
+      final batch = await _first(_batches, {
+        'select': 'batch_code,production_date,operator_id',
+        'id': 'eq.${approval['batch_id']}',
+      });
 
       String operatorName = '-';
       if (batch != null && batch['operator_id'] != null) {
-        final operator = await _client
-            .from('users')
-            .select('full_name')
-            .eq('id', batch['operator_id'])
-            .maybeSingle();
+        final operator = await _first(_users, {
+          'select': 'full_name',
+          'id': 'eq.${batch['operator_id']}',
+        });
         operatorName = (operator?['full_name'] ?? '-').toString();
       }
 
       String supervisorName = '-';
       if (approval['supervisor_id'] != null) {
-        final supervisor = await _client
-            .from('users')
-            .select('full_name')
-            .eq('id', approval['supervisor_id'])
-            .maybeSingle();
+        final supervisor = await _first(_users, {
+          'select': 'full_name',
+          'id': 'eq.${approval['supervisor_id']}',
+        });
         supervisorName = (supervisor?['full_name'] ?? '-').toString();
       }
 
@@ -108,38 +128,35 @@ class ApprovalRepository {
 
   /// Riwayat produksi selesai dari tabel `production_history`.
   Future<List<ProductionHistoryModel>> getProductionHistoryList() async {
-    final rows = await _client
-        .from('production_history')
-        .select()
-        .order('completed_at', ascending: false);
+    final rows = await _api.get(
+      _history,
+      query: {'select': '*', 'order': 'completed_at.desc'},
+    );
 
     final List<ProductionHistoryModel> result = [];
     for (final item in rows as List) {
-      final history = Map<String, dynamic>.from(item);
+      final history = Map<String, dynamic>.from(item as Map);
 
-      final batch = await _client
-          .from('production_batches')
-          .select('batch_code, operator_id')
-          .eq('id', history['batch_id'])
-          .maybeSingle();
+      final batch = await _first(_batches, {
+        'select': 'batch_code,operator_id',
+        'id': 'eq.${history['batch_id']}',
+      });
 
       String operatorName = '-';
       if (batch != null && batch['operator_id'] != null) {
-        final operator = await _client
-            .from('users')
-            .select('full_name')
-            .eq('id', batch['operator_id'])
-            .maybeSingle();
+        final operator = await _first(_users, {
+          'select': 'full_name',
+          'id': 'eq.${batch['operator_id']}',
+        });
         operatorName = (operator?['full_name'] ?? '-').toString();
       }
 
       String approvedByName = '-';
       if (history['approved_by'] != null) {
-        final approver = await _client
-            .from('users')
-            .select('full_name')
-            .eq('id', history['approved_by'])
-            .maybeSingle();
+        final approver = await _first(_users, {
+          'select': 'full_name',
+          'id': 'eq.${history['approved_by']}',
+        });
         approvedByName = (approver?['full_name'] ?? '-').toString();
       }
 
@@ -165,38 +182,44 @@ class ApprovalRepository {
   }) async {
     final batch = await _getBatchWaitingApproval(batchId);
 
-    final qc = await _client
-        .from('quality_controls')
-        .select('result')
-        .eq('batch_id', batchId)
-        .maybeSingle();
+    final qc = await _first(_qc, {
+      'select': 'result',
+      'batch_id': 'eq.$batchId',
+    });
 
     final now = DateTime.now().toIso8601String();
 
-    // 1. Catat keputusan Supervisor
-    await _client.from('approvals').upsert({
-      'batch_id': batchId,
-      'supervisor_id': supervisorId,
-      'approval_status': ApprovalWorkflow.approvedDecision,
-      'comments': comments,
-      'approved_at': now,
-    }, onConflict: 'batch_id');
+    // 1. Catat keputusan Supervisor (POST /approvals?on_conflict=batch_id)
+    await _api.upsert(
+      _approvals,
+      onConflict: 'batch_id',
+      data: {
+        'batch_id': batchId,
+        'supervisor_id': supervisorId,
+        'approval_status': ApprovalWorkflow.approvedDecision,
+        'comments': comments,
+        'approved_at': now,
+      },
+    );
 
-    // 2. Batch selesai
-    await _client.from('production_batches').update({
-      'status': ApprovalWorkflow.approve(),
-      'updated_at': now,
-    }).eq('id', batchId);
+    // 2. Batch selesai (PATCH /production_batches?id=eq.{batchId})
+    await _api.patch(
+      _batches,
+      query: {'id': 'eq.$batchId', 'select': 'id'},
+      data: {
+        'status': ApprovalWorkflow.approve(),
+        'updated_at': now,
+      },
+    );
 
     // 3. Masuk Production History (sekali saja per batch)
-    final existing = await _client
-        .from('production_history')
-        .select('id')
-        .eq('batch_id', batchId)
-        .maybeSingle();
+    final existing = await _first(_history, {
+      'select': 'id',
+      'batch_id': 'eq.$batchId',
+    });
 
     if (existing == null) {
-      await _client.from('production_history').insert({
+      await _api.post(_history, data: {
         'batch_id': batchId,
         'completed_at': now,
         'approved_by': supervisorId,
@@ -217,28 +240,35 @@ class ApprovalRepository {
 
     final now = DateTime.now().toIso8601String();
 
-    await _client.from('approvals').upsert({
-      'batch_id': batchId,
-      'supervisor_id': supervisorId,
-      'approval_status': ApprovalWorkflow.rejectedDecision,
-      'comments': comments,
-      'approved_at': now,
-    }, onConflict: 'batch_id');
+    await _api.upsert(
+      _approvals,
+      onConflict: 'batch_id',
+      data: {
+        'batch_id': batchId,
+        'supervisor_id': supervisorId,
+        'approval_status': ApprovalWorkflow.rejectedDecision,
+        'comments': comments,
+        'approved_at': now,
+      },
+    );
 
-    await _client.from('production_batches').update({
-      'status': ApprovalWorkflow.reject(),
-      'updated_at': now,
-    }).eq('id', batchId);
+    await _api.patch(
+      _batches,
+      query: {'id': 'eq.$batchId', 'select': 'id'},
+      data: {
+        'status': ApprovalWorkflow.reject(),
+        'updated_at': now,
+      },
+    );
   }
 
   /// Memastikan batch memang masih menunggu approval
   /// (mencegah batch yang sama diproses dua kali).
   Future<Map<String, dynamic>> _getBatchWaitingApproval(String batchId) async {
-    final batch = await _client
-        .from('production_batches')
-        .select('status, current_volume')
-        .eq('id', batchId)
-        .maybeSingle();
+    final batch = await _first(_batches, {
+      'select': 'status,current_volume',
+      'id': 'eq.$batchId',
+    });
 
     if (batch == null) {
       throw Exception('Batch tidak ditemukan.');
@@ -248,6 +278,6 @@ class ApprovalRepository {
     }
 
     debugPrint('Approval batch $batchId, status: ${batch['status']}');
-    return Map<String, dynamic>.from(batch);
+    return batch;
   }
 }

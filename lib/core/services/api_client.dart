@@ -64,6 +64,19 @@ class ApiClient {
         data: data, headers: {'Prefer': 'return=minimal'});
   }
 
+  /// UPSERT: POST dengan on_conflict. Jika baris dengan kunci yang sama
+  /// sudah ada, baris tersebut diperbarui.
+  Future<dynamic> upsert(String path,
+      {required Object data, required String onConflict}) {
+    return _send(
+      'POST',
+      path,
+      query: {'on_conflict': onConflict},
+      data: data,
+      headers: {'Prefer': 'resolution=merge-duplicates,return=minimal'},
+    );
+  }
+
   /// PATCH (ubah data). Mengembalikan baris yang berubah;
   /// list kosong berarti tidak ada yang berubah (biasanya diblokir RLS).
   Future<List<dynamic>> patch(String path,

@@ -1,44 +1,46 @@
 import 'package:flutter/foundation.dart';
-import 'package:supabase_flutter/supabase_flutter.dart';
 
-import '../core/services/supabase_service.dart';
+import '../core/services/api_client.dart';
 import '../features/reports/models/report_model.dart';
 
+/// Repository Reports.
+/// Endpoint: production_batches, quality_controls, approvals,
+/// production_history, users (/rest/v1/...)
 class ReportRepository {
   ReportRepository();
 
-  final SupabaseClient _client = SupabaseService.client;
+  final ApiClient _api = ApiClient.instance;
 
   /// Seluruh batch dengan tanggal produksi pada [year], lengkap dengan
   /// hasil QC, volume akhir, dan nama supervisor.
   Future<List<ReportRow>> getBatchesByYear(int year) async {
-    final response = await _client
-        .from('production_batches')
-        .select('''
-          id, batch_code, production_date, shift, tank,
-          current_volume, status, operator_id,
-          users!production_batches_operator_id_fkey(full_name)
-        ''')
-        .gte('production_date', '$year-01-01')
-        .lte('production_date', '$year-12-31')
-        .order('production_date', ascending: false);
+    final response = await _api.get(
+      '/production_batches',
+      query: {
+        'select': 'id,batch_code,production_date,shift,tank,'
+            'current_volume,status,operator_id,'
+            'users!production_batches_operator_id_fkey(full_name)',
+        'and': '(production_date.gte.$year-01-01,production_date.lte.$year-12-31)',
+        'order': 'production_date.desc',
+      },
+    );
 
     final batches = (response as List)
-        .map((e) => Map<String, dynamic>.from(e))
+        .map((e) => Map<String, dynamic>.from(e as Map))
         .toList();
 
     if (batches.isEmpty) return [];
 
-    final qcByBatch = await _loadIndexed('quality_controls', 'batch_id, result');
+    final qcByBatch = await _loadIndexed('/quality_controls', 'batch_id,result');
     final approvalByBatch = await _loadIndexed(
-      'approvals',
-      'batch_id, supervisor_id, approval_status',
+      '/approvals',
+      'batch_id,supervisor_id,approval_status',
     );
     final historyByBatch = await _loadIndexed(
-      'production_history',
-      'batch_id, final_volume, approved_by',
+      '/production_history',
+      'batch_id,final_volume,approved_by',
     );
-    final userNames = await _loadIndexed('users', 'id, full_name', key: 'id');
+    final userNames = await _loadIndexed('/users', 'id,full_name', key: 'id');
 
     return batches.map((batch) {
       final id = batch['id'].toString();
@@ -85,18 +87,18 @@ class ReportRepository {
   /// Memuat satu tabel dan mengindeksnya berdasarkan kolom [key].
   /// Kalau gagal, laporan tetap tampil (hanya kolom terkait yang kosong).
   Future<Map<String, Map<String, dynamic>>> _loadIndexed(
-    String table,
+    String path,
     String columns, {
     String key = 'batch_id',
   }) async {
     try {
-      final response = await _client.from(table).select(columns);
+      final response = await _api.get(path, query: {'select': columns});
       return {
         for (final row in response as List)
           (row as Map)[key].toString(): Map<String, dynamic>.from(row),
       };
     } catch (e) {
-      debugPrint('ReportRepository._loadIndexed($table): $e');
+      debugPrint('ReportRepository._loadIndexed($path): $e');
       return {};
     }
   }
